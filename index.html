@@ -6,6 +6,53 @@ const initial={Push:[['Incline Dumbbell Bench Press',4,'8–10'],['Machine Chest
 const endpoint='https://api.github.com/repos/doxuantrien12-arch/gymbrooo/contents/journal.enc';
 const branch='gymbrooo-data', storageKey='gymbrooo-v1';
 let session=null, busy=false, timer, message='Chỉ lưu trên thiết bị';
+let remembered=false, editing=false, stale=false;
+const marker='gymbrooo-clean-version';
+function vault(action,value){
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open('gymbrooo-device-v1',1);
+  req.onupgradeneeded=()=>req.result.createObjectStore('access');
+  req.onerror=req.onblocked=()=>reject(Error('Không thể mở bộ nhớ thiết bị.'));
+  req.onsuccess=()=>{
+   const db=req.result;
+   const tx=db.transaction('access',action==='get'?'readonly':'readwrite');
+   const store=tx.objectStore('access');
+   const job=action==='put'?store.put(value,'github'):store[action]('github');
+   tx.oncomplete=()=>resolve(job.result);
+   tx.onabort=()=>reject(Error('Không lưu được phiên.'));
+   db.close();
+  };
+ });
+}
+async function rememberDevice(){
+ const key=await crypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const sealed=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,bytes(session.token));
+ await vault('put',{key,iv,sealed,journal:session.key});
+ remembered=true;
+}
+async function restore(){
+ busy=true;status('Đang kiểm tra thiết bị…');
+ try{
+  const item=await vault('get');
+  if(!item){status('Chỉ lưu trên thiết bị');return}
+  remembered=true;
+  const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:item.iv},item.key,item.sealed);
+  session={token:new TextDecoder().decode(plain),key:item.journal};
+ }catch{status('Không khôi phục được phiên. Vào Cài đặt để kết nối lại.')}
+ finally{busy=false;status(message)}
+ if(session)await run('auto');
+}
+async function forget(){
+ if(busy)return;
+ disconnect();busy=true;status('Đang ngắt kết nối…');
+ try{
+  await vault('delete');remembered=false;
+  localStorage.setItem('gymbrooo-logout',String(Date.now()));
+  status('Đã quên thiết bị · Nhật ký vẫn lưu trên máy');
+ }catch{status('Chưa xóa được phiên đã lưu. Kiểm tra bộ nhớ trình duyệt.')}
+ finally{busy=false;status(message)}
+}
 const panel=`<section>
 <h2>Đồng bộ GitHub</h2>
 <p>doxuantrien12-arch/gymbrooo · gymbrooo-data</p>
@@ -16,16 +63,18 @@ const panel=`<section>
 <label>Token GitHub<input style="display:block;width:100%" id="pat" type="password" required autocomplete="off"></label>
 <label>Mật khẩu mã hóa riêng<input style="display:block;width:100%" id="pass" type="password" required minlength="16" autocomplete="new-password"></label>
 <p>Dùng mật khẩu mạnh, duy nhất, từ 16 ký tự. Lưu vào trình quản lý mật khẩu để dùng trên cả hai máy. Quên mật khẩu sẽ không giải mã được bản trên GitHub.</p>
-<button class="primary">Kết nối và kiểm tra</button></form>
-<div class="line"><button id="refresh">Đồng bộ ngay</button><button id="off">Ngắt kết nối</button></div>
+<label style="padding:12px;background:#252f27;border-radius:12px"><input id="remember" type="checkbox" style="width:20px;height:20px;vertical-align:middle;accent-color:#b9fa70"> Ghi nhớ trên thiết bị này</label>
+<small>Chỉ bật trên máy riêng. Người dùng trình duyệt này và mã chạy trên cùng tên miền có thể dùng quyền đã lưu. Mỗi trình duyệt cần thiết lập riêng.</small>
+<button style="display:block;margin-top:12px" class="primary">Kết nối và kiểm tra</button></form>
+<div class="line"><button id="refresh">Đồng bộ ngay</button><button id="off">Quên thiết bị này</button></div>
 <p id="status" role="status"></p>
-<small>Trong tab đang kết nối, thay đổi đã lưu sẽ được gửi sau 3 giây. Đồng bộ ngay trước khi đổi máy và sau khi quay lại. Tải lại trang sẽ ngắt kết nối.</small></section>`;
+<small>Trong tab đang kết nối, thay đổi đã lưu sẽ được gửi sau 3 giây. Đồng bộ ngay trước khi đổi máy và sau khi quay lại. Nếu bật ghi nhớ, ứng dụng tự kết nối khi mở và kiểm tra khi quay lại hoặc mỗi phút. Quên thiết bị sẽ xóa quyền đã lưu, vẫn giữ nhật ký cục bộ.</small></section>`;
 function status(t){
  message=t;
  for(const id of ['status','badge'])if($(id))$(id).textContent=t;
  if($('connect')){
   $('connect').hidden=!!session;
-  $('refresh').hidden=$('off').hidden=!session;
+  $('refresh').hidden=!session; $('off').hidden=!session&&!remembered;
   for(const b of [$('refresh'),$('off'),$('connect').querySelector('button')])b.disabled=busy;
  }
 }
@@ -59,7 +108,7 @@ async function api(method,body){
  return r.json();
 }
 function unchanged(){
- if((localStorage.getItem(storageKey)||baseline)!==JSON.stringify(s))throw Error('Tab khác đã sửa nhật ký. Tải lại trang.');
+ if(stale|| (localStorage.getItem(storageKey)||baseline)!==JSON.stringify(s))throw Error('Tab khác đã sửa nhật ký. Tải lại trang.');
 }
 async function push(){
  unchanged();
@@ -71,18 +120,22 @@ async function push(){
  session.sha=result.content.sha;
  localStorage.setItem('gymbrooo-sha',session.sha);
  if(data!==JSON.stringify(s))queueSync();
- else status('Đã đồng bộ GitHub · '+new Date().toLocaleTimeString('vi-VN'));
+ else synced();
 }
 function encodePacket(cipher,iv){
  const packet=new Uint8Array(29+cipher.byteLength);
  packet.set([1,...session.salt,...iv]);packet.set(new Uint8Array(cipher),29);
  return encode(packet);
 }
-async function run(mode,password){
+function synced(){
+ localStorage.setItem(marker,session.sha);
+ status('Đã đồng bộ GitHub · '+new Date().toLocaleTimeString('vi-VN')+(remembered?' · Đã ghi nhớ':''));
+}
+async function run(mode,password,persist=false){
  if(busy||!session)return;
  busy=true;clearTimeout(timer);status('Đang đồng bộ…');
  try{
-  if(mode==='push')return await push();
+  if(mode==='push'&&session.sha)return await push();
   const start=JSON.stringify(s);
   unchanged();
   const file=await api('GET');
@@ -93,6 +146,9 @@ async function run(mode,password){
    session.key=await derive(password,session.salt);
    return await push();
   }
+  if(mode==='auto'&&file.sha===session.sha&&file.sha===localStorage.getItem(marker)){
+   synced();return;
+  }
   if(!file.content||file.encoding!=='base64')throw Error('Không đọc được tệp.');
   const raw=Uint8Array.from(atob(file.content),c=>c.charCodeAt(0));
   if(raw[0]!==1)throw Error('Định dạng không hỗ trợ.');
@@ -102,45 +158,77 @@ async function run(mode,password){
   const remote=JSON.parse(new TextDecoder().decode(decrypted));
   if(!valid(remote))throw Error('Dữ liệu không hợp lệ.');
   unchanged();
+  if(start!==JSON.stringify(s)&&!password){queueSync();return}
   if(start!==JSON.stringify(s))throw Error('Có thay đổi trên máy. Kết nối lại.');
+  const previous=localStorage.getItem('gymbrooo-sha');
+  const clean=previous&&localStorage.getItem(marker)===previous;
+  if(mode==='auto'&&start!==JSON.stringify(remote)){
+   if(!clean&&file.sha===previous){session.sha=file.sha;return await push()}
+   if(!clean||editing||document.querySelector?.('[data-unsaved]')){
+    session.sha=undefined;
+    status(!clean?'Hai máy có thay đổi · Vào Cài đặt → Đồng bộ ngay để chọn bản giữ lại':'Có bản mới · Lưu dữ liệu đang nhập rồi đồng bộ');
+    return;
+   }
+  }
   session.sha=file.sha;
   if(start!==JSON.stringify(remote)){
-   const action=prompt('Máy này có '+s.logs.length+' set, '+s.food.length+' món, '+s.body.length+' chỉ số. GitHub có '+remote.logs.length+' set, '+remote.food.length+' món, '+remote.body.length+' chỉ số. Không tự gộp. Nhập 1 để thay bản trên máy bằng GitHub, 2 để thay bản GitHub bằng máy này. Hủy để xuất JSON trước.');
+   const action=mode==='auto'?'1':prompt('Máy này có '+s.logs.length+' set, '+s.food.length+' món, '+s.body.length+' chỉ số. GitHub có '+remote.logs.length+' set, '+remote.food.length+' món, '+remote.body.length+' chỉ số. Không tự gộp. Nhập 1 để thay bản trên máy bằng GitHub, 2 để thay bản GitHub bằng máy này. Hủy để xuất JSON trước.');
    if(action==='2')return await push();
    if(action!=='1')return disconnect();
    localStorage.setItem(storageKey,JSON.stringify(remote));s=remote;render();
   }
   localStorage.setItem('gymbrooo-sha',file.sha);
-  status('Đã đồng bộ GitHub · '+new Date().toLocaleTimeString('vi-VN'));
+  synced();
  }catch(e){
+  if(!password&&session?.key&&e.name!=='OperationError'&&!/HTTP 40[13]/.test(e.message)){
+   session.sha=undefined;
+   status('Chưa đồng bộ · '+(e.name==='Error'?e.message:'Kiểm tra mạng. Sẽ thử lại.'));
+   return;
+  }
   disconnect();status('Đã ngắt đồng bộ · '+(e.name==='OperationError'?'Sai mật khẩu hoặc tệp bị hỏng.':e.name==='Error'?e.message:'Kiểm tra mạng và trình duyệt.'));
- }finally{busy=false;status(message)}
+ }finally{
+  if(password&&session?.key&&session.sha&&persist){
+   try{await rememberDevice();status(message+' · Đã ghi nhớ')}
+   catch{status('Đã kết nối nhưng không lưu được phiên trên thiết bị này.')}
+  }
+  busy=false;status(message);
+ }
 }
 function disconnect(){clearTimeout(timer);session=null;status('Chỉ lưu trên thiết bị')}
 function queueSync(){
  if(!session)return;
  clearTimeout(timer);status('Đang chờ gửi lên GitHub…');
- timer=setTimeout(()=>busy?queueSync():run('push'),3000);
+ timer=setTimeout(()=>busy?queueSync():run(session.sha?'push':'auto'),3000);
 }
 function wire(){
- status(message);
+ editing=false;status(message);
  if(!$('connect'))return;
  $('connect').onsubmit=e=>{
   e.preventDefault();if(busy)return;
+  if(remembered)return status('Hãy chọn Quên thiết bị này trước khi kết nối lại.');
   session={token:$('pat').value.trim()};
-  const password=$('pass').value;e.target.reset();run('connect',password);
+  const password=$('pass').value,persist=$('remember').checked;e.target.reset();run('connect',password,persist);
  };
- $('off').onclick=disconnect;
+ $('off').onclick=forget;
  $('refresh').onclick=()=>run(message.startsWith('Đang chờ')?'push':'pull');
 }
-window.addEventListener('storage',e=>{if(e.key===storageKey){disconnect();status('Tab khác đã sửa nhật ký. Tải lại trang.')}});
+window.addEventListener('storage',e=>{if(e.key==='gymbrooo-logout'){remembered=false;disconnect()}if(e.key===storageKey){stale=true;disconnect();status('Tab khác đã sửa nhật ký. Tải lại trang.')}});
 
-let s;try{s=JSON.parse(localStorage.getItem('gymbrooo-v1'))}catch{}if(s&&!valid(s))throw Error('Dữ liệu cục bộ không hợp lệ');s=s||{plan:initial,logs:[],food:[],body:[],schedule:['Rest','Push','Pull','Lower','Rest','FullBody','Rest'],targets:{kcal:2800,p:160,c:360,f:80}};let tab='Dashboard',date=today(),day='Push',selected='';const baseline=JSON.stringify(s);const save=()=>{localStorage.setItem(storageKey,JSON.stringify(s));queueSync()};const esc=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const tabs=['Dashboard','Tập luyện','Dinh dưỡng','Tiến độ','Lịch tập','Cài đặt'];function go(t){tab=t;render()}function sumFood(){return s.food.filter(x=>x.date===date).reduce((a,x)=>({kcal:a.kcal+x.kcal,p:a.p+x.p,c:a.c+x.c,f:a.f+x.f}),{kcal:0,p:0,c:0,f:0})}function metric(n,v){return '<section><small>'+n+'</small><div class="metric">'+v+'</div></section>'}function dateBox(){return '<label>Ngày <input type="date" id="date" value="'+date+'"></label>'}function render(){ $('nav').innerHTML=tabs.map(t=>'<button class="'+(tab===t?'active':'')+'" data-tab="'+t+'">'+t+'</button>').join('');$('nav').querySelectorAll('button').forEach(b=>b.onclick=()=>go(b.dataset.tab));let h=dateBox();let f=sumFood();if(tab==='Dashboard'){h+='<h2>Tổng quan</h2><div class="grid">'+metric('Buổi tập hôm nay',s.schedule[new Date(date+'T12:00').getDay()])+metric('Sets đã ghi',s.logs.filter(x=>x.date===date).length)+metric('Calories',f.kcal+' / '+s.targets.kcal)+metric('Protein',f.p+' / '+s.targets.p+' g')+'</div><section><h2>Nhắc nhở</h2><p>Ưu tiên kỹ thuật, RIR 3–4 cho thân dưới. Dừng nếu đau tăng hoặc lan xuống chân. Đau lưng kéo dài cần được khám.</p></section>'}
+function checkRemote(){
+ if(session&&!busy&&!document.hidden&&!stale)run('auto');
+}
+document.addEventListener('input',e=>{if(e.target.matches('.line input[id]'))e.target.dataset.unsaved='1';else if(e.target.matches('input,textarea'))editing=true});
+document.addEventListener('visibilitychange',checkRemote);
+window.addEventListener('online',checkRemote);
+window.addEventListener('pageshow',e=>{if(e.persisted)checkRemote()});
+setInterval(checkRemote,60000);
+
+let s;try{s=JSON.parse(localStorage.getItem('gymbrooo-v1'))}catch{}if(s&&!valid(s))throw Error('Dữ liệu cục bộ không hợp lệ');s=s||{plan:initial,logs:[],food:[],body:[],schedule:['Rest','Push','Pull','Lower','Rest','FullBody','Rest'],targets:{kcal:2800,p:160,c:360,f:80}};let tab='Dashboard',date=today(),day='Push',selected='';const baseline=JSON.stringify(s);const save=()=>{if(stale)throw Error('Tải lại trang');localStorage.removeItem(marker);localStorage.setItem(storageKey,JSON.stringify(s));queueSync()};const esc=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));const tabs=['Dashboard','Tập luyện','Dinh dưỡng','Tiến độ','Lịch tập','Cài đặt'];function go(t){tab=t;render()}function sumFood(){return s.food.filter(x=>x.date===date).reduce((a,x)=>({kcal:a.kcal+x.kcal,p:a.p+x.p,c:a.c+x.c,f:a.f+x.f}),{kcal:0,p:0,c:0,f:0})}function metric(n,v){return '<section><small>'+n+'</small><div class="metric">'+v+'</div></section>'}function dateBox(){return '<label>Ngày <input type="date" id="date" value="'+date+'"></label>'}function render(){ $('nav').innerHTML=tabs.map(t=>'<button class="'+(tab===t?'active':'')+'" data-tab="'+t+'">'+t+'</button>').join('');$('nav').querySelectorAll('button').forEach(b=>b.onclick=()=>go(b.dataset.tab));let h=dateBox();let f=sumFood();if(tab==='Dashboard'){h+='<h2>Tổng quan</h2><div class="grid">'+metric('Buổi tập hôm nay',s.schedule[new Date(date+'T12:00').getDay()])+metric('Sets đã ghi',s.logs.filter(x=>x.date===date).length)+metric('Calories',f.kcal+' / '+s.targets.kcal)+metric('Protein',f.p+' / '+s.targets.p+' g')+'</div><section><h2>Nhắc nhở</h2><p>Ưu tiên kỹ thuật, RIR 3–4 cho thân dưới. Dừng nếu đau tăng hoặc lan xuống chân. Đau lưng kéo dài cần được khám.</p></section>'}
 if(tab==='Tập luyện'){h+='<h2>Nhật ký tập</h2><select id="day">'+Object.keys(s.plan).map(x=>'<option '+(day===x?'selected':'')+'>'+x+'</option>').join('')+'</select>';s.plan[day].forEach((x,i)=>{h+='<section><b>'+esc(x[0])+'</b><p>'+x[1]+' sets × '+esc(x[2])+'</p>';for(let j=0;j<x[1];j++){let old=s.logs.find(l=>l.date===date&&l.day===day&&l.name===x[0]&&l.set===j);h+='<div class="line"><small>Set '+(j+1)+'</small><input type="number" min="0" step=".25" placeholder="kg" id="w'+i+'_'+j+'" value="'+(old?.kg??'')+'"><input type="number" min="1" placeholder="reps/giây" id="r'+i+'_'+j+'" value="'+(old?.reps??'')+'"><input type="number" min="0" max="10" placeholder="RIR" id="q'+i+'_'+j+'" value="'+(old?.rir??'')+'"><button data-set="'+i+','+j+'">'+(old?'✓ Cập nhật':'Lưu')+'</button></div>'}h+='</section>'})}
 if(tab==='Dinh dưỡng'){h+='<h2>Dinh dưỡng</h2><div class="grid">'+Object.keys(f).map(k=>metric(k.toUpperCase(),Math.round(f[k])+' / '+s.targets[k])).join('')+'</div><section><form id="food"><label>Món ăn <input name="name" required></label><div class="line">'+['kcal','p','c','f'].map(k=>'<label>'+k.toUpperCase()+'<input name="'+k+'" type="number" min="0" step=".1" required></label>').join('')+'</div><button class="primary">Thêm món</button></form></section>'+s.food.map((x,i)=>x.date===date?'<section>'+esc(x.name)+' · '+x.kcal+' kcal · P '+x.p+'g <button data-del="'+i+'">Xóa</button></section>':'').join('')}
 if(tab==='Tiến độ'){let names=[...new Set(s.logs.map(x=>x.name))];if(!names.includes(selected))selected=names[0]||'';h+='<h2>Tiến độ</h2><section><form id="body"><div class="line"><label>Cân nặng (kg)<input name="kg" type="number" min="1" step=".1" required></label><label>Đau lưng (0–10)<input name="pain" type="number" min="0" max="10" required></label></div><button class="primary">Lưu chỉ số</button></form></section><section><h3>Cân nặng</h3><canvas id="weightChart"></canvas><p>'+s.body.slice(-7).map(x=>esc(x.date)+': '+x.kg+' kg / đau '+x.pain+'/10').join(' · ')+'</p></section><section><h3>Mức tạ cao nhất theo ngày</h3><select id="exercise">'+names.map(n=>'<option '+(n===selected?'selected':'')+'>'+esc(n)+'</option>').join('')+'</select><canvas id="liftChart"></canvas><p>Chỉ so sánh cùng bài, cùng kỹ thuật. Các bài giữ tĩnh ghi thời gian vào ô reps/giây.</p></section>'}
 if(tab==='Lịch tập'){h+='<h2>Lịch tuần</h2>'+[1,2,3,4,5,6,0].map(i=>'<section class="line"><b>'+['Chủ nhật','Thứ hai','Thứ ba','Thứ tư','Thứ năm','Thứ sáu','Thứ bảy'][i]+'</b><select data-schedule="'+i+'">'+['Rest',...Object.keys(s.plan)].map(n=>'<option '+(s.schedule[i]===n?'selected':'')+'>'+n+'</option>').join('')+'</select></section>').join('')+'<section><h3>Chỉnh giáo án</h3><p>Chọn buổi và sửa từng dòng theo mẫu Tên bài | sets | reps.</p><select id="day">'+Object.keys(s.plan).map(n=>'<option '+(day===n?'selected':'')+'>'+n+'</option>').join('')+'</select><textarea id="plan" rows="12" style="width:100%;background:#101311;color:white;padding:12px;margin:12px 0">'+esc(s.plan[day].map(x=>x.join(' | ')).join('\n'))+'</textarea><button id="savePlan">Lưu giáo án</button></section>'}
 if(tab==='Cài đặt'){h+='<h2>Cài đặt</h2>'+panel+'<section><form id="targets">'+Object.keys(s.targets).map(k=>'<label>'+k+' <input type="number" min="1" name="'+k+'" value="'+s.targets[k]+'" required></label>').join('')+'<button class="primary">Lưu mục tiêu</button></form><p>Mục tiêu mặc định chỉ là ví dụ, có thể chỉnh.</p></section><section><h3>Sao lưu và chuyển thiết bị</h3><p>Bản sao JSON chứa dữ liệu cá nhân. Hãy giữ riêng.</p><button id="export">Xuất JSON</button><label>Nhập bản sao lưu <input type="file" id="import" accept=".json"></label></section>'}
-$('view').innerHTML=h;wire();$('date').onchange=e=>{date=e.target.value;render()};if($('day'))$('day').onchange=e=>{day=e.target.value;render()};document.querySelectorAll('[data-set]').forEach(b=>b.onclick=()=>{let [i,j]=b.dataset.set.split(',').map(Number),key=i+'_'+j,w=$('w'+key),r=$('r'+key),q=$('q'+key);if(!r.value||!r.checkValidity()||!w.checkValidity()||!q.checkValidity())return alert('Kiểm tra số reps, tạ và RIR');let name=s.plan[day][i][0];s.logs=s.logs.filter(x=>!(x.date===date&&x.day===day&&x.name===name&&x.set===j));s.logs.push({date,day,name,set:j,kg:+w.value,reps:+r.value,rir:q.value===''?null:+q.value});save();b.textContent='✓ Cập nhật'});if($('food'))$('food').onsubmit=e=>{e.preventDefault();let d=new FormData(e.target);s.food.push({date,name:d.get('name'),kcal:+d.get('kcal'),p:+d.get('p'),c:+d.get('c'),f:+d.get('f')});save();render()};document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{s.food.splice(+b.dataset.del,1);save();render()});if($('body'))$('body').onsubmit=e=>{e.preventDefault();let d=new FormData(e.target);s.body=s.body.filter(x=>x.date!==date);s.body.push({date,kg:+d.get('kg'),pain:+d.get('pain')});save();render()};if($('exercise'))$('exercise').onchange=e=>{selected=e.target.value;render()};if($('weightChart')){chart('weightChart',s.body.map(x=>[x.date,x.kg]));let m={};s.logs.filter(x=>x.name===selected).forEach(x=>m[x.date]=Math.max(m[x.date]||0,x.kg));chart('liftChart',Object.entries(m))}document.querySelectorAll('[data-schedule]').forEach(b=>b.onchange=()=>{s.schedule[+b.dataset.schedule]=b.value;save()});if($('savePlan'))$('savePlan').onclick=()=>{let rows=$('plan').value.trim().split('\n').map(x=>x.split('|').map(y=>y.trim()));if(rows.some(x=>x.length!==3||!x[0]||!x[2]||!Number.isInteger(+x[1])||+x[1]<1||+x[1]>20))return alert('Kiểm tra định dạng');s.plan[day]=rows.map(x=>[x[0],+x[1],x[2]]);save();render()};if($('targets'))$('targets').onsubmit=e=>{e.preventDefault();let d=new FormData(e.target);Object.keys(s.targets).forEach(k=>s.targets[k]=+d.get(k));save();render()};if($('export'))$('export').onclick=()=>{let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(s)],{type:'application/json'}));a.download='gymbrooo-backup.json';a.click();URL.revokeObjectURL(a.href)};if($('import'))$('import').onchange=async e=>{try{let x=JSON.parse(await e.target.files[0].text());if(!valid(x))throw Error();if(confirm('Thay dữ liệu hiện tại bằng bản sao lưu?')){s=x;save();render()}}catch{alert('Bản sao lưu không hợp lệ')}}}
+$('view').innerHTML=h;wire();$('date').onchange=e=>{date=e.target.value;render()};if($('day'))$('day').onchange=e=>{day=e.target.value;render()};document.querySelectorAll('[data-set]').forEach(b=>b.onclick=()=>{let [i,j]=b.dataset.set.split(',').map(Number),key=i+'_'+j,w=$('w'+key),r=$('r'+key),q=$('q'+key);if(!r.value||!r.checkValidity()||!w.checkValidity()||!q.checkValidity())return alert('Kiểm tra số reps, tạ và RIR');let name=s.plan[day][i][0];s.logs=s.logs.filter(x=>!(x.date===date&&x.day===day&&x.name===name&&x.set===j));s.logs.push({date,day,name,set:j,kg:+w.value,reps:+r.value,rir:q.value===''?null:+q.value});save();for(const field of [w,r,q])delete field.dataset.unsaved;b.textContent='✓ Cập nhật'});if($('food'))$('food').onsubmit=e=>{e.preventDefault();let d=new FormData(e.target);s.food.push({date,name:d.get('name'),kcal:+d.get('kcal'),p:+d.get('p'),c:+d.get('c'),f:+d.get('f')});save();render()};document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{s.food.splice(+b.dataset.del,1);save();render()});if($('body'))$('body').onsubmit=e=>{e.preventDefault();let d=new FormData(e.target);s.body=s.body.filter(x=>x.date!==date);s.body.push({date,kg:+d.get('kg'),pain:+d.get('pain')});save();render()};if($('exercise'))$('exercise').onchange=e=>{selected=e.target.value;render()};if($('weightChart')){chart('weightChart',s.body.map(x=>[x.date,x.kg]));let m={};s.logs.filter(x=>x.name===selected).forEach(x=>m[x.date]=Math.max(m[x.date]||0,x.kg));chart('liftChart',Object.entries(m))}document.querySelectorAll('[data-schedule]').forEach(b=>b.onchange=()=>{s.schedule[+b.dataset.schedule]=b.value;save()});if($('savePlan'))$('savePlan').onclick=()=>{let rows=$('plan').value.trim().split('\n').map(x=>x.split('|').map(y=>y.trim()));if(rows.some(x=>x.length!==3||!x[0]||!x[2]||!Number.isInteger(+x[1])||+x[1]<1||+x[1]>20))return alert('Kiểm tra định dạng');s.plan[day]=rows.map(x=>[x[0],+x[1],x[2]]);save();render()};if($('targets'))$('targets').onsubmit=e=>{e.preventDefault();let d=new FormData(e.target);Object.keys(s.targets).forEach(k=>s.targets[k]=+d.get(k));save();render()};if($('export'))$('export').onclick=()=>{let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(s)],{type:'application/json'}));a.download='gymbrooo-backup.json';a.click();URL.revokeObjectURL(a.href)};if($('import'))$('import').onchange=async e=>{try{let x=JSON.parse(await e.target.files[0].text());if(!valid(x))throw Error();if(confirm('Thay dữ liệu hiện tại bằng bản sao lưu?')){s=x;save();render()}}catch{alert('Bản sao lưu không hợp lệ')}}}
 function chart(id,data){let c=$(id),w=c.width=Math.max(280,c.clientWidth),h=c.height=220,g=c.getContext('2d');data.sort((a,b)=>a[0].localeCompare(b[0]));g.fillStyle='#aab7ad';if(!data.length){g.fillText('Chưa có dữ liệu',20,30);return}let lo=Math.min(...data.map(x=>x[1])),hi=Math.max(...data.map(x=>x[1]));if(lo===hi){lo-=1;hi+=1}g.font='12px system-ui';for(let i=0;i<5;i++){let y=15+i*43;g.fillStyle='#aab7ad';g.fillText((hi-(hi-lo)*i/4).toFixed(1),0,y+4);g.strokeStyle='#39463d';g.beginPath();g.moveTo(45,y);g.lineTo(w-10,y);g.stroke()}g.strokeStyle='#b9fa70';g.lineWidth=3;g.beginPath();data.forEach((x,i)=>{let px=45+(w-60)*i/Math.max(1,data.length-1),py=15+172*(hi-x[1])/(hi-lo);i?g.lineTo(px,py):g.moveTo(px,py)});g.stroke();data.forEach((x,i)=>{let px=45+(w-60)*i/Math.max(1,data.length-1),py=15+172*(hi-x[1])/(hi-lo);g.fillStyle='#b9fa70';g.beginPath();g.arc(px,py,4,0,7);g.fill();if(i===0||i===data.length-1){g.fillStyle='#aab7ad';g.fillText(x[0].slice(5),Math.min(px,w-40),210)}})}render();
-</script></html>
+restore();</script></html>
